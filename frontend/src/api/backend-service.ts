@@ -1,6 +1,12 @@
 import { request } from './client'
 import { moduleMeta } from '@/data/modules'
-import type { ActionResult, EntryRow, OverviewResult, PageResult } from '@/data/types'
+import type {
+  ActionResult,
+  DeliveryResult,
+  EntryRow,
+  OverviewResult,
+  PageResult,
+} from '@/data/types'
 
 export { moduleMeta }
 
@@ -68,3 +74,48 @@ export async function loadOverview(): Promise<OverviewResult> {
   if (!response.ok) throw new Error('运营概览读取失败')
   return await response.json()
 }
+
+// ---- 数字化交付：按办理标识续做、交付并查回已答复结果 ----
+
+export type DeliveryPayload = {
+  request_id?: string
+  target_format?: string
+  resolution?: string
+  identity?: string
+  remark?: string
+}
+
+export async function getDeliveryJob(jobKey: string): Promise<DeliveryResult> {
+  const response = await request(`/api/digital/jobs/${encodeURIComponent(jobKey)}`)
+  if (!response.ok) throw new Error('办理状态读取失败')
+  return await response.json()
+}
+
+export async function getDeliveryAnswer(jobKey: string, requestId: string): Promise<DeliveryResult> {
+  const response = await request(
+    `/api/digital/jobs/${encodeURIComponent(jobKey)}/answers/${encodeURIComponent(requestId)}`,
+  )
+  if (!response.ok) throw new Error('已答复结果读取失败')
+  return await response.json()
+}
+
+async function postDelivery(
+  jobKey: string,
+  action: 'prepare' | 'deliver' | 'withdraw' | 'restore',
+  payload: DeliveryPayload,
+): Promise<DeliveryResult> {
+  const response = await request(`/api/digital/jobs/${encodeURIComponent(jobKey)}/${action}`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+  return await response.json()
+}
+
+export const prepareDelivery = (key: string, payload: DeliveryPayload = {}) =>
+  postDelivery(key, 'prepare', payload)
+export const deliverJob = (key: string, payload: DeliveryPayload = {}) =>
+  postDelivery(key, 'deliver', payload)
+export const withdrawJob = (key: string, payload: DeliveryPayload = {}) =>
+  postDelivery(key, 'withdraw', payload)
+export const restoreJob = (key: string, payload: DeliveryPayload = {}) =>
+  postDelivery(key, 'restore', payload)

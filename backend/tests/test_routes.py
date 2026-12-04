@@ -194,3 +194,135 @@ def test_heritage_skill_training_flow(client):
         "values": {"师傅姓名": "李秀兰", "徒弟姓名": "学徒A", "传授技艺": "苏绣", "学习周期": "3年"}
     })
     assert t_resp.json()["ok"] is True
+
+# ---- 数字化交付回执 API ----
+
+def _confirmed_doc(client, title="数字化底本", index="DOCU-D1", version="v1"):
+    resp = client.post("/api/documentation", json={
+        "values": {"文献标题": title, "文献类型": "专著", "索引编号": index,
+                   "入库日期": "2026-01-01", "生效版本": version}
+    })
+    assert resp.json()["ok"] is True
+    eid = resp.json()["entry"]["id"]
+    client.post(f"/api/documentation/{eid}/actions", json={"action": "编目入库"})
+    return eid
+
+
+def _job(client, title="数字化底本", fmt="PDF/A", resolution="600dpi"):
+    resp = client.post("/api/digital_archive", json={
+        "values": {"源文件": title, "格式转换": fmt, "分辨率": resolution,
+                   "归档日期": "2026-05-01"}
+    })
+    assert resp.json()["ok"] is True
+    return resp.json()["entry"]
+
+
+def test_digital_archive_registration_has_job_key(client):
+    _confirmed_doc(client)
+    entry = _job(client)
+    assert entry["办理标识"]
+    assert entry["交付状态"] == "未开始"
+    assert entry["底本身份"].startswith("数字化底本#DOCU-D1@")
+
+
+def test_digital_prepare_and_deliver(client):
+    _confirmed_doc(client)
+    entry = _job(client)
+    key = entry["办理标识"]
+
+    prepared = client.post(f"/api/digital/jobs/{key}/prepare", json={}).json()
+    assert prepared["ok"] is True
+    assert prepared["交付"] is False
+    assert prepared["artifact"]["状态"] == "半成品"
+
+    delivered = client.post(f"/api/digital/jobs/{key}/deliver", json={}).json()
+    assert delivered["ok"] is True
+    assert delivered["交付"] is True
+    assert delivered["receipt"]["回执号"]
+
+    view = client.get(f"/api/digital/jobs/{key}").json()
+    assert view["交付状态"] == "已交付"
+    assert view["交付回执号"] == delivered["receipt"]["回执号"]
+
+
+def test_digital_deliver_check_failures(client):
+    _confirmed_doc(client)
+    entry = _job(client)
+    key = entry["办理标识"]
+
+    bad_format = client.post(f"/api/digital/jobs/{key}/deliver", json={"target_format": "DOCX"}).json()
+    assert bad_format["ok"] is False
+    assert bad_format["receipt"] is None
+    assert bad_format["checks"]["目标格式"]["ok"] is False
+
+    bad_resolution = client.post(f"/api/digital/jobs/{key}/deliver", json={"resolution": "高清"}).json()
+    assert bad_resolution["ok"] is False
+    assert bad_resolution["checks"]["分辨率"]["ok"] is False
+
+    bad_identity = client.post(f"/api/digital/jobs/{key}/deliver",
+                               json={"identity": "数字化底本#DOCU-Z@v9"}).json()
+    assert bad_identity["ok"] is False
+    assert bad_identity["checks"]["底本身份"]["ok"] is False
+
+
+def test_digital_idempotent_and_replay(client):
+    _confirmed_doc(client)
+    entry = _job(client)
+    key = entry["办理标识"]
+
+    first = client.post(f"/api/digital/jobs/{key}/deliver", json={"request_id": "r-1"}).json()
+    again = client.post(f"/api/digital/jobs/{key}/deliver", json={"request_id": "r-1"}).json()
+    other = client.post(f"/api/digital/jobs/{key}/deliver", json={"request_id": "r-2"}).json()
+    assert again["replayed"] is True
+    assert other["replayed"] is True
+    assert {first["receipt"]["回执号"], again["receipt"]["回执号"], other["receipt"]["回执号"]} == {
+        first["receipt"]["回执号"]}
+
+    saved = client.get(f"/api/digital/jobs/{key}/answers/r-1")
+    assert saved.status_code == 200
+    assert saved.json()["receipt"]["回执号"] == first["receipt"]["回执号"]
+
+    receipts = client.get(f"/api/digital/jobs/{key}/receipts").json()
+    assert receipts["total"] == 1
+
+
+def test_digital_withdraw_keeps_history(client):
+    _confirmed_doc(client)
+    entry = _job(client)
+    key = entry["办理标识"]
+
+    client.post(f"/api/digital/jobs/{key}/prepare", json={})
+    first = client.post(f"/api/digital/jobs/{key}/deliver", json={}).json()
+    client.post(f"/api/digital/jobs/{key}/prepare",
+                json={"target_format": "TIFF", "resolution": "400dpi"})
+
+    withdrawn = client.post(f"/api/digital/jobs/{key}/withdraw", json={"remark": "复核"}).json()
+    assert withdrawn["交付状态"] == "已停止"
+    assert first["receipt"]["回执号"] in [r["回执号"] for r in withdrawn["receipts"]]
+    assert withdrawn["待复核产物"]
+
+    blocked = client.post(f"/api/digital/jobs/{key}/deliver",
+                          json={"target_format": "TIFF", "resolution": "400dpi"}).json()
+    assert blocked["ok"] is False
+    assert blocked["receipt"] is None
+
+    receipts = client.get(f"/api/digital/jobs/{key}/receipts").json()
+    assert receipts["total"] == 1
+
+
+def test_documentation_consumes_digital_receipt_via_api(client):
+    _confirmed_doc(client, title="回执底本", index="DOCU-R1")
+    job = _job(client, title="回执底本")
+    key = job["办理标识"]
+
+    # 处理中不得替换可用副本
+    client.post(f"/api/digital/jobs/{key}/prepare", json={})
+    listing = client.get("/api/documentation").json()
+    doc = next(d for d in listing["items"] if d["文献标题"] == "回执底本")
+    assert doc.get("可用副本产物") in (None, "")
+
+    delivered = client.post(f"/api/digital/jobs/{key}/deliver", json={}).json()
+    client.post(f"/api/documentation/{doc['id']}/actions", json={"action": "编目入库"})
+    refreshed = client.get(f"/api/documentation/{doc['id']}").json()
+    assert refreshed["可用副本产物"] == delivered["artifact"]["产物编号"]
+    assert refreshed["可用副本回执号"] == delivered["receipt"]["回执号"]

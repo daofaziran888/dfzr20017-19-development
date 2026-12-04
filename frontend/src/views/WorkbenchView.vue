@@ -22,6 +22,14 @@
       </article>
     </div>
 
+    <DeliveryPanel
+      v-if="isDigital && activeJobKey"
+      :job-key="activeJobKey"
+      :initial="deliveryState"
+      @close="closeDelivery"
+      @updated="onDeliveryUpdated"
+    />
+
     <p class="status-legend">
       <span v-for="item in statusSummary" :key="item.status" class="legend-item">
         {{ item.status }}：{{ item.count }}
@@ -59,6 +67,15 @@
               @click="runAction(action, row)"
             >
               {{ action }}
+            </button>
+            <button
+              v-if="isDigital"
+              class="link"
+              type="button"
+              :data-testid="`continue-${row.id}`"
+              @click="openDelivery(row)"
+            >
+              按办理标识续做
             </button>
           </td>
         </tr>
@@ -99,14 +116,19 @@ import { computed, onMounted, ref } from 'vue'
 import {
   createEntry,
   downloadEntries,
+  getDeliveryJob,
   listEntries,
   moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
-import type { EntryRow } from '@/data/types'
+import type { DeliveryResult, EntryRow } from '@/data/types'
+import DeliveryPanel from '@/views/DeliveryPanel.vue'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
+const isDigital = computed(() => props.moduleKey === 'digital_archive')
+const activeJobKey = ref('')
+const deliveryState = ref<DeliveryResult | null>(null)
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
@@ -176,6 +198,37 @@ async function runAction(action: string, row: EntryRow) {
   }
 }
 
+async function openDelivery(row: EntryRow) {
+  const jobKey = String(row['办理标识'] ?? '')
+  if (!jobKey) {
+    errorMessage.value = '该记录缺少办理标识，请先登记数字化'
+    return
+  }
+  activeJobKey.value = jobKey
+  sessionStorage.setItem('digital-active-job', jobKey)
+  await loadDeliveryState(jobKey)
+  await reload()
+}
+
+function closeDelivery() {
+  activeJobKey.value = ''
+  sessionStorage.removeItem('digital-active-job')
+}
+
+async function loadDeliveryState(jobKey: string) {
+  try {
+    deliveryState.value = await getDeliveryJob(jobKey)
+  } catch (error) {
+    deliveryState.value = null
+    errorMessage.value = error instanceof Error ? error.message : '办理状态读取失败'
+  }
+}
+
+function onDeliveryUpdated(result: DeliveryResult) {
+  deliveryState.value = result
+  void reload()
+}
+
 let requestNumber = 0
 async function reload() {
   const current = ++requestNumber
@@ -190,5 +243,15 @@ async function reload() {
   }
 }
 
-onMounted(reload)
+onMounted(async () => {
+  await reload()
+  // 浏览器刷新后按原办理标识重新打开办理面板，交付状态与刷新前一致。
+  if (isDigital.value) {
+    const saved = sessionStorage.getItem('digital-active-job')
+    if (saved) {
+      activeJobKey.value = saved
+      await loadDeliveryState(saved)
+    }
+  }
+})
 </script>
